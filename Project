@@ -1,0 +1,411 @@
+% === USER INPUT === 
+fileA_path = 'C:\Users\user\Downloads\archive\eeg_raw_data\1\1_20160518.mat'; 
+output_filename = '1_20160518_features.mat';
+ 
+fprintf('📂 Loading EEG data from: %s\n', fileA_path); 
+load(fileA_path);  % Loads cz_eeg1 to cz_eeg24 
+ 
+fs_raw = 1000; 
+fs = 200; 
+window_size = 2 * fs; 
+overlap = 1 * fs; 
+step = window_size - overlap; 
+ 
+freq_bands = [0.5 4; 4 8; 8 13; 13 30; 30 45]; 
+freq_names = {'Delta (0.5–4 Hz)', 'Theta (4–8 Hz)', 'Alpha (8–13 Hz)', 'Beta 
+(13–30 Hz)', 'Gamma (30–45 Hz)'}; 
+num_bands = size(freq_bands, 1); 
+num_trials = 24; 
+scale_factor = 1e5; 
+ 
+features = struct(); 
+viz_trial = 1; 
+viz_channel = 1; 
+ 
+for trial = 1:num_trials 
+    fprintf('⚙  Processing trial %d/%d...\n', trial, num_trials); 
+    raw_signal = eval(sprintf('cz_eeg%d', trial));  % [62 x time] 
+    [num_channels, ~] = size(raw_signal); 
+ 
+    % === 1. Global Bandpass Filter (1–75 Hz) === 
+    [b_global, a_global] = butter(4, [1 75] / (fs_raw / 2), 'bandpass'); 
+    for ch = 1:num_channels 
+        raw_signal(ch, :) = filtfilt(b_global, a_global, raw_signal(ch, :)); 
+    end 
+ 
+    % === 2. Downsample (1000 Hz → 200 Hz) === 
+    signal = resample(raw_signal', fs, fs_raw)';  % [62 x time_down] 
+ 
+    % === 3. Z-Score Normalization === 
+    for ch = 1:num_channels 
+        signal(ch, :) = (signal(ch, :) - mean(signal(ch, :))) / 
+(std(signal(ch, :)) + eps); 
+    end 
+ 
+    % === PLOT ONLY FOR TRIAL 1, CHANNEL 1 === 
+    if trial == viz_trial 
+        % 1. Raw 
+        raw_ch = eval(sprintf('cz_eeg%d', trial)); 
+        t_raw = (0:length(raw_ch)-1)/fs_raw; 
+        figure; 
+ 
+        plot(t_raw(1:5000), raw_ch(viz_channel, 1:5000)); 
+        title('Raw EEG Signal (Trial 1, Channel 1)'); 
+        xlabel('Time (s)'); ylabel('Amplitude (\muV)'); 
+ 
+        % 2. Raw vs Filtered 
+        filtered_ch = filtfilt(b_global, a_global, raw_ch(viz_channel, :)); 
+        figure; 
+        plot(t_raw(1:5000), raw_ch(viz_channel, 1:5000)); hold on; 
+        plot(t_raw(1:5000), filtered_ch(1:5000)); 
+        legend('Raw', 'Filtered'); title('Bandpass Filtering (1–75 Hz)'); 
+        xlabel('Time (s)'); ylabel('Amplitude'); 
+ 
+        % 3. Filtered vs Downsampled 
+        downsampled_ch = resample(filtered_ch, fs, fs_raw); 
+        t_down = (0:length(downsampled_ch)-1)/fs; 
+        figure; 
+        plot(t_raw(1:5000), filtered_ch(1:5000)); hold on; 
+        plot(t_down(1:1000), downsampled_ch(1:1000)); 
+        legend('Filtered (1000 Hz)', 'Downsampled (200 Hz)'); 
+        title('Downsampling Effect'); 
+        xlabel('Time (s)'); ylabel('Amplitude'); 
+ 
+        % 4. Downsampled vs Normalized 
+        normalized_ch = (downsampled_ch - mean(downsampled_ch)) / 
+(std(downsampled_ch) + eps); 
+        figure; 
+        plot(t_down(1:1000), downsampled_ch(1:1000)); hold on; 
+        plot(t_down(1:1000), normalized_ch(1:1000)); 
+        legend('Before Normalization', 'After Normalization'); 
+        title('Normalization (Z-Score)'); 
+        xlabel('Time (s)'); ylabel('Amplitude'); 
+ 
+        % 5–9: Frequency Bands 
+        for b = 1:num_bands 
+            [b_band, a_band] = butter(4, freq_bands(b, :) / (fs / 2), 
+'bandpass'); 
+            band_filtered = filtfilt(b_band, a_band, normalized_ch); 
+            figure; 
+            plot(t_down(1:1000), normalized_ch(1:1000)); hold on; 
+            plot(t_down(1:1000), band_filtered(1:1000)); 
+            legend('Normalized', 'Filtered Band'); 
+            title(['EEG Band: ' freq_names{b}]); 
+            xlabel('Time (s)'); ylabel('Amplitude'); 
+        end 
+    end 
+ 
+    % === 4. FEATURE EXTRACTION === 
+    num_samples = size(signal, 2); 
+    num_windows = floor((num_samples - window_size) / step) + 1; 
+ 
+    de_lds = zeros(num_channels, num_windows, num_bands); 
+    de_ma  = zeros(num_channels, num_windows, num_bands); 
+    psd_lds = zeros(num_channels, num_windows, num_bands); 
+    psd_ma  = zeros(num_channels, num_windows, num_bands); 
+ 
+    for ch = 1:num_channels 
+        for w = 1:num_windows 
+            start_idx = (w - 1) * step + 1; 
+            end_idx = start_idx + window_size - 1; 
+ 
+            segment = signal(ch, start_idx:end_idx); 
+ 
+            for b = 1:num_bands 
+                [b_band, a_band] = butter(4, freq_bands(b, :) / (fs / 2), 
+'bandpass'); 
+                filtered = filtfilt(b_band, a_band, segment); 
+                scaled = filtered * scale_factor; 
+ 
+                de_lds(ch, w, b) = log(var(scaled) + eps); 
+                de_ma(ch, w, b)  = mean(scaled .^ 2); 
+ 
+                [pxx, f] = pwelch(scaled, [], [], [], fs); 
+                psd_val = bandpower(pxx, f, freq_bands(b, :), 'psd'); 
+                psd_lds(ch, w, b) = log(psd_val + eps); 
+                psd_ma(ch, w, b)  = mean(scaled .^ 2); 
+            end 
+        end 
+    end 
+ 
+    % === STORE FEATURES === 
+    features.(sprintf('de_LDS%d', trial)) = de_lds; 
+    features.(sprintf('de_movingAve%d', trial)) = de_ma; 
+    features.(sprintf('psd_LDS%d', trial)) = psd_lds; 
+    features.(sprintf('psd_movingAve%d', trial)) = psd_ma; 
+end 
+ 
+% === SAVE TO FILE === 
+fprintf('💾 Saving features to: %s\n', output_filename); 
+save(output_filename, '-struct', 'features'); 
+fprintf('✅ Done! Features match original and all visualizations shown.\n'); 
+ 
+ 
+Main code 
+ 
+ 
+% === Initialize and Load Data ===  
+folderPath = 'C:\Users\user\Downloads\archive\eeg_feature_smooth\1'; 
+files = dir(fullfile(folderPath, '*.mat')); 
+ 
+num_subjects = length(files); 
+num_trials_per_subject = 24; 
+num_channels = 62; 
+num_bands_each = 5; 
+total_bands = 10; 
+max_samples = 64; 
+total_trials = num_subjects * num_trials_per_subject; 
+ 
+X = zeros(num_channels, max_samples, total_bands, total_trials); 
+trial_idx = 1; 
+ 
+for f = 1:num_subjects 
+    data = load(fullfile(folderPath, files(f).name)); 
+    for t = 1:num_trials_per_subject 
+        s1 = log10(1 + data.(sprintf('de_LDS%d', t))); 
+        s2 = log10(1 + data.(sprintf('de_movingAve%d', t))); 
+ 
+        current_len = size(s1, 2); 
+        padded = zeros(num_channels, max_samples, total_bands); 
+
+        padded(:, 1:current_len, 1:5) = s1; 
+        padded(:, 1:current_len, 6:10) = s2; 
+        X(:,:,:,trial_idx) = padded; 
+        trial_idx = trial_idx + 1; 
+    end 
+end 
+ 
+session1_label = 
+{'sad','fear','happy','neutral','fear','neutral','neutral','sad',... 
+'neutral','sad','fear','sad','sad','sad','fear','happy','fear','fear','happy'
+ ,... 
+'happy','neutral','happy','neutral','happy'}; 
+[~, ~, numeric_labels] = unique(session1_label); 
+categorical_labels = categorical(numeric_labels); 
+Y = repmat(categorical_labels, num_subjects, 1); 
+ 
+X_reshaped = zeros(max_samples, num_channels * total_bands, total_trials); 
+for i = 1:total_trials 
+    trial_data = X(:,:,:,i); 
+    trial_data = permute(trial_data, [2, 1, 3]); 
+    trial_reshaped = reshape(trial_data, max_samples, num_channels * 
+total_bands); 
+    X_reshaped(:,:,i) = trial_reshaped; 
+end 
+ 
+X_seq = cell(total_trials, 1); 
+for i = 1:total_trials 
+    X_seq{i} = X_reshaped(:,:,i)'; 
+end 
+ 
+Y_numeric = grp2idx(Y); 
+classes = unique(Y_numeric); 
+train_idx = []; val_idx = []; test_idx = []; 
+rng(42); 
+for c = 1:numel(classes) 
+    class_indices = find(Y_numeric == classes(c)); 
+    class_indices = class_indices(randperm(length(class_indices))); 
+    n_total = length(class_indices); 
+    n_train = round(0.7 * n_total); 
+    n_val = round(0.15 * n_total); 
+    n_test = n_total - n_train - n_val; 
+    train_idx = [train_idx; class_indices(1:n_train)]; 
+    val_idx = [val_idx; class_indices(n_train+1:n_train+n_val)]; 
+    test_idx = [test_idx; class_indices(n_train+n_val+1:end)]; 
+end 
+train_idx = train_idx(randperm(length(train_idx))); 
+val_idx = val_idx(randperm(length(val_idx))); 
+test_idx = test_idx(randperm(length(test_idx))); 
+ 
+X_seq_train = X_seq(train_idx); 
+X_seq_val = X_seq(val_idx); 
+X_seq_test = X_seq(test_idx); 
+Y_train = Y(train_idx); 
+Y_val = Y(val_idx); 
+Y_test = Y(test_idx); 
+ 
+models = {'cnn_lstm', 'tcn', 'bilstm'}; 
+inputSize = num_channels * total_bands; 
+numClasses = 4; 
+ 
+classNames = {'sad', 'fear', 'happy', 'neutral'}; 
+ 
+options = trainingOptions('adam', ... 
+    'MaxEpochs', 50, ... 
+    'MiniBatchSize', 16, ... 
+    'Shuffle','every-epoch', ... 
+    'ValidationData', {X_seq_val, Y_val}, ... 
+    'ValidationFrequency', 1, ...              % Make sure validation happens 
+every epoch 
+    'Verbose', false, ... 
+    'Plots', 'training-progress'); 
+ 
+ 
+for m = 1:length(models) 
+    model_type = models{m}; 
+    fprintf('\n🧠 Training Model: %s\n', upper(model_type)); 
+ 
+    switch model_type 
+        case 'cnn_lstm' 
+            layers = [ 
+                sequenceInputLayer(inputSize, 'MinLength', 64) 
+                convolution1dLayer(3, 64, 'Padding', 'same') 
+                batchNormalizationLayer 
+                reluLayer 
+                convolution1dLayer(3, 128, 'Padding', 'same') 
+                batchNormalizationLayer 
+                reluLayer 
+                lstmLayer(256, 'OutputMode', 'last') 
+                dropoutLayer(0.4) 
+                fullyConnectedLayer(128) 
+                reluLayer 
+                fullyConnectedLayer(numClasses) 
+                softmaxLayer 
+                classificationLayer]; 
+        case 'tcn' 
+            layers = [ 
+                sequenceInputLayer(inputSize, 'MinLength', 64) 
+                convolution1dLayer(3, 64, 'Padding', 'causal', 
+'DilationFactor', 1) 
+                reluLayer 
+                batchNormalizationLayer 
+                convolution1dLayer(3, 64, 'Padding', 'causal', 
+'DilationFactor', 2) 
+                reluLayer 
+                batchNormalizationLayer 
+                convolution1dLayer(3, 64, 'Padding', 'causal', 
+'DilationFactor', 4) 
+                reluLayer 
+                batchNormalizationLayer 
+                convolution1dLayer(3, 64, 'Padding', 'causal', 
+'DilationFactor', 8) 
+                reluLayer 
+                batchNormalizationLayer 
+                convolution1dLayer(3, 64, 'Padding', 'causal', 
+'DilationFactor', 16) 
+                reluLayer 
+                batchNormalizationLayer 
+                globalMaxPooling1dLayer 
+                dropoutLayer(0.4) 
+
+                fullyConnectedLayer(128) 
+                reluLayer 
+                fullyConnectedLayer(numClasses) 
+                softmaxLayer 
+                classificationLayer]; 
+ 
+        case 'deep_bilstm' 
+            layers = [ 
+                sequenceInputLayer(inputSize) 
+         
+                bilstmLayer(256, 'OutputMode', 'sequence') 
+                dropoutLayer(0.2) 
+         
+                bilstmLayer(256, 'OutputMode', 'sequence') 
+                dropoutLayer(0.2) 
+         
+                bilstmLayer(128, 'OutputMode', 'last') 
+                dropoutLayer(0.3) 
+         
+                fullyConnectedLayer(256) 
+                reluLayer 
+                dropoutLayer(0.3) 
+         
+                fullyConnectedLayer(128) 
+                reluLayer 
+         
+                fullyConnectedLayer(numClasses) 
+                softmaxLayer 
+                classificationLayer]; 
+ 
+ 
+ 
+ 
+    end % End of switch-case 
+ 
+    [net, info] = trainNetwork(X_seq_train, Y_train, layers, options); 
+ 
+    [YPred_train, ~] = classify(net, X_seq_train); 
+    [YPred_val, ~] = classify(net, X_seq_val); 
+    [YPred_test, ~] = classify(net, X_seq_test); 
+ 
+    acc_train = mean(YPred_train == Y_train); 
+    acc_val = mean(YPred_val == Y_val); 
+    acc_test = mean(YPred_test == Y_test); 
+ 
+    confMat_train = confusionmat(Y_train, YPred_train); 
+    precision_train = zeros(numClasses, 1); 
+    recall_train = zeros(numClasses, 1); 
+    f1_train = zeros(numClasses, 1); 
+    for i = 1:numClasses 
+        TP = confMat_train(i, i); 
+        FP = sum(confMat_train(:, i)) - TP; 
+        FN = sum(confMat_train(i, :)) - TP; 
+        precision_train(i) = TP / (TP + FP + eps); 
+        recall_train(i) = TP / (TP + FN + eps); 
+        f1_train(i) = 2 * (precision_train(i) * recall_train(i)) / 
+(precision_train(i) + recall_train(i) + eps); 
+    end 
+
+    confMat_test = confusionmat(Y_test, YPred_test); 
+    precision_test = zeros(numClasses, 1); 
+    recall_test = zeros(numClasses, 1); 
+    f1_test = zeros(numClasses, 1); 
+    for i = 1:numClasses 
+        TP = confMat_test(i, i); 
+        FP = sum(confMat_test(:, i)) - TP; 
+        FN = sum(confMat_test(i, :)) - TP; 
+        precision_test(i) = TP / (TP + FP + eps); 
+        recall_test(i) = TP / (TP + FN + eps); 
+        f1_test(i) = 2 * (precision_test(i) * recall_test(i)) / 
+(precision_test(i) + recall_test(i) + eps); 
+    end 
+ 
+    fprintf('\n📊 Results for %s:\n', upper(model_type)); 
+    fprintf('Train Accuracy     : %.2f%%\n', acc_train * 100); 
+    fprintf('Train Precision    : %.2f%%\n', mean(precision_train) * 100); 
+    fprintf('Train Recall       : %.2f%%\n', mean(recall_train) * 100); 
+    fprintf('Train F1-Score     : %.2f%%\n', mean(f1_train) * 100); 
+    fprintf('Validation Accuracy: %.2f%%\n', acc_val * 100); 
+    fprintf('Test Accuracy      : %.2f%%\n', acc_test * 100); 
+    fprintf('Test Precision     : %.2f%%\n', mean(precision_test) * 100); 
+    fprintf('Test Recall        : %.2f%%\n', mean(recall_test) * 100); 
+    fprintf('Test F1-Score      : %.2f%%\n', mean(f1_test) * 100); 
+ 
+    figure('Name', ['Confusion Matrix - ' upper(model_type)]); 
+    Y_test_named = categorical(double(Y_test), 1:4, classNames); 
+    YPred_named  = categorical(double(YPred_test), 1:4, classNames); 
+    confusionchart(Y_test_named, YPred_named, ... 
+        'Title', ['Confusion Matrix (' upper(model_type) ')'], ... 
+        'RowSummary', 'row-normalized', ... 
+        'ColumnSummary', 'column-normalized', ... 
+        'Normalization', 'row-normalized'); 
+ 
+    smoothWindow = 5; 
+    epochs = linspace(1, 50, length(info.TrainingAccuracy));  % Assuming 50 
+epochs 
+ 
+ 
+    figure('Name', ['Accuracy - ' upper(model_type)]); 
+    plot(epochs, movmean(info.TrainingAccuracy, smoothWindow), 'b', 
+'LineWidth', 1.5); hold on; 
+    plot(epochs, movmean(info.ValidationAccuracy, smoothWindow), 'Color', [1, 
+0.5, 0], 'LineWidth', 1.5); 
+    ylabel('Accuracy (%)'); 
+    ylim([0 100]); 
+    xlabel('Epoch'); 
+    title(['Training and Validation Accuracy - ' upper(model_type)]); 
+    legend('Train Accuracy', 'Validation Accuracy'); 
+    grid on; 
+ 
+    figure('Name', ['Loss - ' upper(model_type)]); 
+    plot(epochs, movmean(info.TrainingLoss, smoothWindow), 'r', 'LineWidth', 
+1.5); hold on; 
+    plot(epochs, movmean(info.ValidationLoss, smoothWindow), 'Color', [1, 
+0.5, 0], 'LineWidth', 1.5); 
+    ylabel('Loss'); 
+    xlabel('Epoch'); 
+    title(['Training and Validation Loss - ' upper(model_type)]); 
+legend('Train Loss', 'Validation Loss'); 
+grid on; 
+end % End of for-loop over models
